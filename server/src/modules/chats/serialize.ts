@@ -47,7 +47,8 @@ export function chatDisplayName(contact: Contact, customerName?: string | null):
 
 type ChatWithRelations = Chat & {
   contact: Contact & { customer?: { name: string } | null };
-  messages?: MessageWithRelations[];
+  /** Newest first; only the first is used, for the list preview. */
+  messages?: Array<Pick<Message, 'body' | 'type' | 'direction'>>;
 };
 
 export function toChatDTO(c: ChatWithRelations): ChatDTO {
@@ -59,6 +60,7 @@ export function toChatDTO(c: ChatWithRelations): ChatDTO {
   }
   return {
     id: c.id,
+    accountId: c.waAccountId,
     jid: c.jid,
     name: chatDisplayName(c.contact, c.contact.customer?.name),
     isGroup: c.contact.isGroup,

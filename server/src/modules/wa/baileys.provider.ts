@@ -131,7 +131,10 @@ export class BaileysProvider implements WhatsAppProvider {
       syncFullHistory: true, // pull complete chat history at pairing
       generateHighQualityLinkPreview: false,
       getMessage: async (key: any) => {
-        const m = await prisma.message.findFirst({ where: { waMessageId: key.id ?? '' } });
+        // Scope to this account — another linked number may hold the same id
+        const m = await prisma.message.findFirst({
+          where: { waMessageId: key.id ?? '', chat: { waAccountId: this.accountId } },
+        });
         return (m?.raw as any)?.message ?? undefined;
       },
     });
@@ -228,7 +231,7 @@ export class BaileysProvider implements WhatsAppProvider {
       if (pair) this.emitLidPairs([pair]);
     });
 
-    sock.ev.on('messaging-history.set', async ({ contacts, chats, messages, lidPnMappings }: any) => {
+    sock.ev.on('messaging-history.set', async ({ contacts, chats, messages, lidPnMappings, progress, syncType }: any) => {
       // Pairs first, so LID chats are merged before this chunk's messages land
       const pairs: LidPnPair[] = [];
       for (const m of lidPnMappings ?? []) {
@@ -251,6 +254,8 @@ export class BaileysProvider implements WhatsAppProvider {
         contacts: (contacts ?? []).map((c: any) => ({ ...c, id: this.preferPn(c) })),
         chats: (chats ?? []).map((c: any) => ({ ...c, id: this.preferPn(c) })),
         messages: normalized,
+        progress: typeof progress === 'number' ? progress : null,
+        syncType: syncType ?? null,
       });
     });
 

@@ -27,6 +27,11 @@ export const sendMessageSchema = z.object({
   message: 'text or mediaId required',
 });
 
+export const waAccountSchema = z.object({
+  name: z.string().trim().min(1).max(60),
+});
+
+export type WaAccountInput = z.infer<typeof waAccountSchema>;
 export type LoginInput = z.infer<typeof loginSchema>;
 export type CreateUserInput = z.infer<typeof createUserSchema>;
 export type UpdateUserInput = z.infer<typeof updateUserSchema>;

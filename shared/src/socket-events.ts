@@ -9,6 +9,8 @@ export interface ServerToClientEvents {
   /** `fromChatId` (an anonymous-LID duplicate) was folded into `intoChatId` and no longer exists. */
   'chat:merged': (payload: { fromChatId: string; intoChatId: string }) => void;
   'wa:status': (status: WaStatusDTO) => void;
+  /** A slice of synced history was stored for this number — refresh its chat list. */
+  'chats:synced': (payload: { accountId: string }) => void;
 }
 
 /** Events clients emit to the server */

@@ -3,7 +3,29 @@ import { prisma } from '../../db.js';
 import { emitStaff } from '../../realtime.js';
 import { saveMediaBuffer } from '../media/storage.js';
 import { messageInclude, toChatDTO, toMessageDTO } from '../chats/serialize.js';
+import { hasMediaKey, isHiddenJid, normalizeBaileysMessage } from './normalize.js';
 import type { LidPnPair, NormalizedMessage, NormalizedStatusUpdate, WhatsAppProvider } from './provider.js';
+
+/** One chunk of WhatsApp's history sync. */
+export interface HistoryPayload {
+  contacts: any[];
+  chats: any[];
+  messages: NormalizedMessage[];
+  /** 0–100 when WhatsApp reports how far the sync is. */
+  progress?: number | null;
+  syncType?: unknown;
+}
+
+/** Media can't be fetched from WhatsApp anymore (expired, or no key to decrypt it). */
+export class MediaUnavailableError extends Error {}
+/** The number isn't connected, so WhatsApp can't be asked for the file right now. */
+export class NotConnectedError extends Error {}
+
+/** History messages stored per batch; a chunk can hold thousands. */
+const HISTORY_SLICE = 500;
+
+/** Media downloads running at once, per number — history holds thousands. */
+const MEDIA_CONCURRENCY = 3;
 
 const STATUS_RANK: Record<string, number> = {
   pending: 0, failed: 0, sent: 1, delivered: 2, read: 3, played: 4,
@@ -14,6 +36,12 @@ export class InboundPipeline {
   private readonly mergedLids = new Set<string>();
   /** Merges run one at a time so two pairs for one chat never race. */
   private mergeQueue: Promise<void> = Promise.resolve();
+  /** In-flight media downloads by message row id, so viewers share one fetch. */
+  private readonly mediaInFlight = new Map<string, Promise<void>>();
+  /** Messages whose media WhatsApp no longer has — don't ask again this process. */
+  private readonly mediaGone = new Set<string>();
+  private mediaActive = 0;
+  private readonly mediaWaiting: Array<() => void> = [];
 
   constructor(
     private readonly waAccountId: string,
@@ -207,6 +235,7 @@ export class InboundPipeline {
    * (unread bump + socket emit + media download) from history backfill.
    */
   async handleMessage(msg: NormalizedMessage, opts: { live: boolean }) {
+    if (isHiddenJid(msg.chatJid)) return;
     try {
       const { chat } = await this.ensureChat(msg.chatJid, msg.fromMe ? null : msg.pushName);
 
@@ -306,33 +335,101 @@ export class InboundPipeline {
         }
         if (chatFull) emitStaff('chat:updated', toChatDTO(chatFull));
 
-        if (isNew && msg.hasMedia) void this.downloadMediaFor(rowId, msg);
+        // History media is fetched on demand when someone opens the chat
+        if (isNew && msg.hasMedia && opts.live) {
+          void this.ensureMedia(rowId).catch((err) => logger.warn({ err, messageId: rowId }, 'media download failed'));
+        }
       }
     } catch (err) {
       logger.error({ err, waMessageId: msg.waMessageId }, 'inbound pipeline failed');
     }
   }
 
-  private async downloadMediaFor(messageId: string, msg: NormalizedMessage) {
+  /**
+   * Make sure a message's media file is stored, downloading it from WhatsApp
+   * if needed. Concurrent calls for the same message share one download.
+   */
+  ensureMedia(messageId: string): Promise<void> {
+    if (this.mediaGone.has(messageId)) {
+      return Promise.reject(new MediaUnavailableError('media is no longer available on WhatsApp'));
+    }
+    let job = this.mediaInFlight.get(messageId);
+    if (!job) {
+      job = this.withMediaSlot(() => this.downloadMedia(messageId)).finally(() => {
+        this.mediaInFlight.delete(messageId);
+      });
+      this.mediaInFlight.set(messageId, job);
+    }
+    return job;
+  }
+
+  private async withMediaSlot<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.mediaActive >= MEDIA_CONCURRENCY) {
+      await new Promise<void>((resolve) => this.mediaWaiting.push(resolve));
+    }
+    this.mediaActive += 1;
     try {
-      const buffer = await this.provider.downloadMedia(msg.raw);
-      const media = await saveMediaBuffer(buffer, msg.mimeType ?? 'application/octet-stream', msg.filename);
-      await prisma.message.update({ where: { id: messageId }, data: { mediaId: media.id } });
-      const full = await prisma.message.findUnique({ where: { id: messageId }, include: messageInclude });
-      if (full) emitStaff('message:updated', toMessageDTO(full));
-    } catch (err) {
-      logger.error({ err, messageId }, 'media download failed');
+      return await fn();
+    } finally {
+      this.mediaActive -= 1;
+      this.mediaWaiting.shift()?.();
     }
   }
 
-  async handleHistory(payload: { contacts: any[]; chats: any[]; messages: NormalizedMessage[] }) {
+  private async downloadMedia(messageId: string) {
+    const row = await prisma.message.findUnique({ where: { id: messageId }, select: { mediaId: true, raw: true } });
+    if (!row) throw new MediaUnavailableError('message not found');
+    if (row.mediaId) return; // someone else fetched it meanwhile
+    if (!row.raw || !hasMediaKey(row.raw)) {
+      this.mediaGone.add(messageId);
+      throw new MediaUnavailableError('WhatsApp did not provide this file');
+    }
+    if (this.provider.getStatus().status !== 'connected') {
+      throw new NotConnectedError('WhatsApp is not connected');
+    }
+
+    let buffer: Buffer;
+    try {
+      buffer = await this.provider.downloadMedia(row.raw);
+    } catch (err) {
+      const code = (err as any)?.output?.statusCode ?? (err as any)?.status;
+      if (code === 404 || code === 410 || /\b(404|410)\b|gone|not found|expired/i.test((err as Error)?.message ?? '')) {
+        this.mediaGone.add(messageId);
+        throw new MediaUnavailableError('media is no longer available on WhatsApp');
+      }
+      throw err;
+    }
+
+    const meta = normalizeBaileysMessage(row.raw as any);
+    const media = await saveMediaBuffer(buffer, meta?.mimeType ?? 'application/octet-stream', meta?.filename ?? null);
+    await prisma.message.update({ where: { id: messageId }, data: { mediaId: media.id } });
+    const full = await prisma.message.findUnique({ where: { id: messageId }, include: messageInclude });
+    if (full) emitStaff('message:updated', toMessageDTO(full));
+  }
+
+  async handleHistory(payload: HistoryPayload) {
+    const started = Date.now();
     logger.info(
       { contacts: payload.contacts.length, chats: payload.chats.length, messages: payload.messages.length },
       'ingesting history sync',
     );
+    // Messages first, newest slice first, so recent chats reach the list fastest
+    const messages = payload.messages
+      .filter((m) => !isHiddenJid(m.chatJid))
+      .sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime());
+    for (let i = 0; i < messages.length; i += HISTORY_SLICE) {
+      try {
+        await this.ingestHistorySlice(messages.slice(i, i + HISTORY_SLICE));
+      } catch (err) {
+        logger.error({ err }, 'history slice failed — retrying it message by message');
+        for (const m of messages.slice(i, i + HISTORY_SLICE)) await this.handleMessage(m, { live: false });
+      }
+      // Let open chat lists pick these chats up now, not at the end of the sync
+      emitStaff('chats:synced', { accountId: this.waAccountId });
+    }
+    // Then names: prefer the saved address-book name over the self-set push name
     for (const c of payload.contacts) {
       if (!c.id) continue;
-      // Prefer the saved address-book name over the self-set push name
       await this.handleContactUpdate({ jid: c.id, name: c.name ?? c.notify ?? null }).catch(() => {});
     }
     // Chat entries carry names too (for groups this is the subject)
@@ -340,15 +437,139 @@ export class InboundPipeline {
       if (!c.id || !c.name) continue;
       await this.handleContactUpdate({ jid: c.id, name: c.name }).catch(() => {});
     }
-    // Oldest first so quoted-message lookups can resolve
-    const ordered = [...payload.messages].sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
-    let done = 0;
-    for (const m of ordered) {
-      await this.handleMessage(m, { live: false });
-      done += 1;
-      if (done % 500 === 0) logger.info({ done, total: ordered.length }, 'history sync progress');
+    if (payload.contacts.length || payload.chats.length) emitStaff('chats:synced', { accountId: this.waAccountId });
+    logger.info({ total: messages.length, ms: Date.now() - started }, 'history sync chunk ingested');
+  }
+
+  /**
+   * Store a slice of history in a handful of bulk queries. handleMessage costs
+   * ~7 round trips per message, far too slow for tens of thousands of them.
+   * History needs none of its live work (unread bumps, socket pushes, media).
+   */
+  private async ingestHistorySlice(slice: NormalizedMessage[]) {
+    if (!slice.length) return;
+    const acct = this.waAccountId;
+
+    // 1. Contacts and chats, one row per conversation
+    const pushNameBy = new Map<string, string>();
+    for (const m of slice) {
+      // Slice is newest first: keep the latest name the customer used
+      if (!m.fromMe && m.pushName && !pushNameBy.has(m.chatJid)) pushNameBy.set(m.chatJid, m.pushName);
     }
-    logger.info({ total: ordered.length }, 'history sync chunk ingested');
+    const jids = [...new Set(slice.map((m) => m.chatJid))];
+    await prisma.contact.createMany({
+      data: jids.map((jid) => {
+        const isGroup = jid.endsWith('@g.us');
+        return {
+          waAccountId: acct,
+          jid,
+          pushName: isGroup ? null : pushNameBy.get(jid) ?? null,
+          phone: isGroup ? null : jid.split('@')[0]!.split(':')[0]!,
+          isGroup,
+        };
+      }),
+      skipDuplicates: true,
+    });
+    const contacts = await prisma.contact.findMany({
+      where: { waAccountId: acct, jid: { in: jids } },
+      select: { id: true, jid: true, pushName: true, isGroup: true },
+    });
+    // A push name is better than nothing, but never overwrite a saved name
+    for (const c of contacts) {
+      const name = pushNameBy.get(c.jid);
+      if (!c.isGroup && !c.pushName && name) {
+        await prisma.contact.update({ where: { id: c.id }, data: { pushName: name } });
+      }
+    }
+    const contactBy = new Map(contacts.map((c) => [c.jid, c.id]));
+    await prisma.chat.createMany({
+      data: jids.map((jid) => ({ waAccountId: acct, contactId: contactBy.get(jid)!, jid })),
+      skipDuplicates: true,
+    });
+    const chats = await prisma.chat.findMany({
+      where: { waAccountId: acct, jid: { in: jids } },
+      select: { id: true, jid: true },
+    });
+    const chatBy = new Map(chats.map((c) => [c.jid, c.id]));
+
+    // 2. Group members' names, as they message
+    const senders = new Map<string, string>();
+    for (const m of slice) {
+      if (m.chatJid.endsWith('@g.us') && !m.fromMe && m.pushName && !m.senderJid.endsWith('@lid')) {
+        if (!senders.has(m.senderJid)) senders.set(m.senderJid, m.pushName);
+      }
+    }
+    if (senders.size) {
+      await prisma.contact.createMany({
+        data: [...senders].map(([jid, pushName]) => ({
+          waAccountId: acct, jid, pushName, phone: jid.split('@')[0]!.split(':')[0]!, isGroup: false,
+        })),
+        skipDuplicates: true,
+      });
+    }
+
+    // 3. Messages. Ones we already hold (our own sends, re-syncs) are skipped;
+    //    a pending send of ours that shows up here has been sent.
+    const seen = new Set<string>();
+    const rows = slice.flatMap((m) => {
+      const chatId = chatBy.get(m.chatJid);
+      const key = `${chatId}|${m.waMessageId}`;
+      if (!chatId || seen.has(key)) return [];
+      seen.add(key);
+      return [{ m, chatId }];
+    });
+    const existing = await prisma.message.findMany({
+      where: { chatId: { in: [...new Set(rows.map((r) => r.chatId))] }, waMessageId: { in: rows.map((r) => r.m.waMessageId) } },
+      select: { id: true, chatId: true, waMessageId: true, status: true, direction: true },
+    });
+    const have = new Set(existing.map((e) => `${e.chatId}|${e.waMessageId}`));
+    const nowSent = existing.filter((e) => e.status === 'pending' && e.direction === 'outbound').map((e) => e.id);
+    if (nowSent.length) await prisma.message.updateMany({ where: { id: { in: nowSent } }, data: { status: 'sent' } });
+
+    const fresh = rows.filter((r) => !have.has(`${r.chatId}|${r.m.waMessageId}`));
+    if (!fresh.length) return;
+    const inserted = await prisma.message.createManyAndReturn({
+      data: fresh.map(({ m, chatId }) => ({
+        chatId,
+        waMessageId: m.waMessageId,
+        direction: m.fromMe ? 'outbound' : 'inbound',
+        senderJid: m.senderJid,
+        type: m.type,
+        body: m.body,
+        status: m.fromMe ? 'sent' : 'delivered',
+        timestamp: m.timestamp,
+        raw: m.raw as object,
+      })),
+      skipDuplicates: true, // a live message for the same id may have landed meanwhile
+      select: { id: true, chatId: true, waMessageId: true },
+    });
+
+    // 4. Replies: link to the quoted message, whether it is in this slice or
+    //    stored earlier. Quotes of messages that arrive later stay unlinked,
+    //    as they did before.
+    const quotedBy = new Map(fresh.map(({ m, chatId }) => [`${chatId}|${m.waMessageId}`, m.quotedWaMessageId]));
+    const quoting = inserted.flatMap((r) => {
+      const q = quotedBy.get(`${r.chatId}|${r.waMessageId}`);
+      return q ? [{ id: r.id, q }] : [];
+    });
+    if (quoting.length) {
+      await prisma.$executeRaw`
+        UPDATE messages m SET quoted_message_id = q.id
+        FROM unnest(${quoting.map((x) => x.id)}::text[], ${quoting.map((x) => x.q)}::text[]) AS v(id, quoted_wa_id)
+        JOIN messages q ON q.wa_message_id = v.quoted_wa_id
+        WHERE m.id = v.id AND q.chat_id = m.chat_id`;
+    }
+
+    // 5. Each chat's last-message time, for list order
+    const latest = new Map<string, Date>();
+    for (const { m, chatId } of fresh) {
+      const t = latest.get(chatId);
+      if (!t || m.timestamp > t) latest.set(chatId, m.timestamp);
+    }
+    await prisma.$executeRaw`
+      UPDATE chats c SET last_message_at = GREATEST(c.last_message_at, v.ts)
+      FROM unnest(${[...latest.keys()]}::text[], ${[...latest.values()].map((d) => d.toISOString())}::timestamp(3)[]) AS v(id, ts)
+      WHERE c.id = v.id`;
   }
 
   async handleStatusUpdates(updates: NormalizedStatusUpdate[]) {
@@ -377,7 +598,7 @@ export class InboundPipeline {
   async handleContactUpdate(update: { jid: string; name: string | null }) {
     if (!update.name) return;
     // LIDs can't be tied to a phone number here — don't create junk rows
-    if (update.jid.endsWith('@lid') || update.jid === 'status@broadcast') return;
+    if (update.jid.endsWith('@lid') || isHiddenJid(update.jid)) return;
     const isGroup = update.jid.endsWith('@g.us');
     const contact = await prisma.contact.upsert({
       where: { waAccountId_jid: { waAccountId: this.waAccountId, jid: update.jid } },

@@ -95,7 +95,7 @@ export default function ConversationPane({ chatId }: { chatId: string }) {
               disabled={loadingOlder}
               className="rounded-full bg-white px-4 py-1 text-xs text-gray-600 shadow hover:bg-gray-50 disabled:opacity-50"
             >
-              {loadingOlder ? 'Loading…' : 'Load older messages'}
+              {loadingOlder ? 'Loading…' : 'Load previous messages'}
             </button>
           </div>
         )}

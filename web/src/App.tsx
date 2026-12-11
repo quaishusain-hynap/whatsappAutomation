@@ -3,18 +3,17 @@ import { Link, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { useAuthStore } from './stores/authStore.ts';
 import { useChatStore } from './stores/chatStore.ts';
 import { connectSocket, disconnectSocket } from './api/socket.ts';
-import { api } from './api/client.ts';
 import LoginPage from './features/login/LoginPage.tsx';
 import ConnectPage from './features/connect/ConnectPage.tsx';
 import ChatPage from './features/chat/ChatPage.tsx';
 import UsersPage from './features/admin/UsersPage.tsx';
-import type { WaStatusDTO } from '@mb/shared';
 
 function NavBar() {
   const user = useAuthStore((s) => s.user);
   const logout = useAuthStore((s) => s.logout);
-  const waStatus = useChatStore((s) => s.waStatus);
+  const accounts = useChatStore((s) => s.accounts);
   const location = useLocation();
+  const connected = accounts.filter((a) => a.status === 'connected').length;
 
   const tab = (to: string, label: string) => (
     <Link
@@ -28,9 +27,9 @@ function NavBar() {
   );
 
   const statusColor =
-    waStatus?.status === 'connected'
+    accounts.length > 0 && connected === accounts.length
       ? 'bg-green-400'
-      : waStatus?.status === 'qr_pending' || waStatus?.status === 'connecting'
+      : connected > 0 || accounts.some((a) => a.status === 'qr_pending' || a.status === 'connecting')
         ? 'bg-yellow-400'
         : 'bg-red-400';
 
@@ -43,7 +42,9 @@ function NavBar() {
       <div className="ml-auto flex items-center gap-3">
         <span className="flex items-center gap-1.5 text-xs text-white/90">
           <span className={`inline-block h-2 w-2 rounded-full ${statusColor}`} />
-          {waStatus?.status ?? 'unknown'}
+          {accounts.length === 1
+            ? accounts[0]!.status
+            : `${connected}/${accounts.length} numbers connected`}
         </span>
         <span className="text-sm text-white/90">{user?.displayName}</span>
         <button
@@ -70,10 +71,8 @@ export default function App() {
       return;
     }
     connectSocket();
-    // initial WA status snapshot (socket only pushes on change)
-    void api<WaStatusDTO>('/api/wa/status')
-      .then((s) => useChatStore.getState().setWaStatus(s))
-      .catch(() => {});
+    // initial snapshot of every linked number (socket only pushes on change)
+    void useChatStore.getState().loadAccounts().catch(() => {});
   }, [user]);
 
   if (booting) {

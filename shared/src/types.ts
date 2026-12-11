@@ -21,6 +21,19 @@ export interface WaStatusDTO {
   phoneNumber?: string | null;
   qrDataUrl?: string | null;
   lastConnectedAt?: string | null;
+  /** Why the last connection attempt was refused (e.g. phone already linked to another account). */
+  error?: string | null;
+  /** True while chat history is still being pulled in after connecting. */
+  syncing?: boolean;
+  /** History sync progress 0–100, when WhatsApp reports it. */
+  syncProgress?: number | null;
+}
+
+/** One linked WhatsApp number, with its live connection status. */
+export interface WaAccountDTO extends WaStatusDTO {
+  name: string;
+  /** Number of chats with unread messages on this account. */
+  unreadChats: number;
 }
 
 export type MessageDirection = 'inbound' | 'outbound';
@@ -70,6 +83,8 @@ export interface MessageDTO {
 
 export interface ChatDTO {
   id: string;
+  /** The linked WhatsApp number (WaAccount) this chat belongs to. */
+  accountId: string;
   jid: string;
   name: string;
   isGroup: boolean;

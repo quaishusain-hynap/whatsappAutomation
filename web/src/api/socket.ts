@@ -18,6 +18,7 @@ export function connectSocket() {
   socket.on('chat:updated', (c) => chat().onChatUpdated(c));
   socket.on('chat:merged', (p) => chat().onChatMerged(p));
   socket.on('wa:status', (s) => chat().setWaStatus(s));
+  socket.on('chats:synced', (p) => chat().onChatsSynced(p.accountId));
 
   socket.on('connect_error', async (err) => {
     if (err.message === 'unauthorized') {

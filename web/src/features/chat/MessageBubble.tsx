@@ -1,4 +1,5 @@
 import { mediaUrl } from '../../api/client.ts';
+import { useEffect } from 'react';
 import { useChatStore } from '../../stores/chatStore.ts';
 import type { MessageDTO } from '@mb/shared';
 
@@ -14,12 +15,45 @@ function Ticks({ status }: { status: MessageDTO['status'] }) {
   );
 }
 
+const MEDIA_TYPES: ReadonlyArray<MessageDTO['type']> = ['image', 'video', 'audio', 'document', 'sticker'];
+
+const MEDIA_NOUN: Partial<Record<MessageDTO['type'], string>> = {
+  image: 'Photo', video: 'Video', audio: 'Voice message', document: 'Document', sticker: 'Sticker',
+};
+
+/** Media not stored yet: ask the server to fetch it from WhatsApp. */
+function PendingMedia({ m }: { m: MessageDTO }) {
+  const state = useChatStore((s) => s.mediaState[m.id]);
+  const fetchMedia = useChatStore((s) => s.fetchMedia);
+
+  useEffect(() => {
+    if (!state) void fetchMedia(m.chatId, m.id);
+  }, [state, m.chatId, m.id, fetchMedia]);
+
+  const noun = MEDIA_NOUN[m.type] ?? 'File';
+  const retry = (
+    <button onClick={() => void fetchMedia(m.chatId, m.id)} className="ml-2 font-medium text-wa-teal hover:underline">
+      Retry
+    </button>
+  );
+  return (
+    <p className="flex items-center rounded bg-black/5 px-3 py-2 text-sm text-gray-500">
+      {(!state || state === 'loading') && (
+        <>
+          <span className="mr-2 inline-block h-3.5 w-3.5 animate-spin rounded-full border-2 border-gray-300 border-t-wa-teal" />
+          Loading {noun.toLowerCase()}…
+        </>
+      )}
+      {state === 'unavailable' && <span className="italic">{noun} is no longer available on WhatsApp</span>}
+      {state === 'offline' && <span>{noun} can be loaded once WhatsApp is connected{retry}</span>}
+      {state === 'error' && <span>Couldn't load {noun.toLowerCase()}{retry}</span>}
+    </p>
+  );
+}
+
 function MediaContent({ m }: { m: MessageDTO }) {
   if (!m.media) {
-    if (m.type !== 'text') {
-      return <p className="text-sm italic text-gray-400">[{m.type} — loading…]</p>;
-    }
-    return null;
+    return MEDIA_TYPES.includes(m.type) ? <PendingMedia m={m} /> : null;
   }
   const url = mediaUrl(m.media.id);
   if (m.type === 'image' || m.type === 'sticker') {

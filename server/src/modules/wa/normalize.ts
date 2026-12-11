@@ -23,6 +23,26 @@ function tsToDate(t: unknown): Date {
 }
 
 /**
+ * Chats we never show: WhatsApp Channels (…@newsletter), status updates and
+ * broadcast lists (…@broadcast).
+ */
+export function isHiddenJid(jid: string): boolean {
+  return jid.endsWith('@newsletter') || jid.endsWith('@broadcast');
+}
+
+const MEDIA_KEYS = ['imageMessage', 'videoMessage', 'audioMessage', 'documentMessage', 'stickerMessage'] as const;
+
+/**
+ * Whether a stored message still carries the key needed to decrypt its media.
+ * WhatsApp leaves it out of some history-sync messages; those can't be fetched.
+ */
+export function hasMediaKey(raw: unknown): boolean {
+  const content = unwrapContent((raw as AnyMsg)?.message);
+  if (!content) return false;
+  return MEDIA_KEYS.some((k) => !!content[k]?.mediaKey);
+}
+
+/**
  * Convert a raw Baileys WAMessage into the provider-agnostic shape.
  * Returns null for messages we deliberately ignore (protocol updates,
  * reactions, polls, broadcast statuses).
@@ -30,7 +50,7 @@ function tsToDate(t: unknown): Date {
 export function normalizeBaileysMessage(waMsg: AnyMsg): NormalizedMessage | null {
   const key = waMsg.key;
   if (!key?.remoteJid || !key.id) return null;
-  if (key.remoteJid === 'status@broadcast') return null;
+  if (isHiddenJid(key.remoteJid)) return null;
 
   const content = unwrapContent(waMsg.message);
   if (!content) return null;
