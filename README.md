@@ -1,4 +1,4 @@
-# MB Travels — WhatsApp Workspace
+# WhatsApp Workspace
 
 Shared-WhatsApp platform: multiple staff log in and chat with clients through one WhatsApp number, with full history, per-message staff attribution, and (in later phases) AI document parsing, a customer CRM, and booking workflows.
 

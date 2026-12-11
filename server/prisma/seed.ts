@@ -19,7 +19,7 @@ async function main() {
   if (!account) {
     await prisma.waAccount.create({
       data: {
-        name: 'MB Travels Primary',
+        name: 'Primary',
         provider: 'baileys',
         status: 'disconnected',
         authDir: 'wa-auth/primary',

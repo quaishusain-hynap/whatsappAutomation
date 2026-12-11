@@ -303,7 +303,7 @@ export default function ChatPage() {
         ) : (
           <div className="chat-bg flex h-full items-center justify-center">
             <div className="rounded-lg bg-white/80 px-8 py-6 text-center shadow-sm">
-              <h2 className="text-lg font-medium text-gray-700">MB Travels WhatsApp</h2>
+              <h2 className="text-lg font-medium text-gray-700">WhatsApp Workspace</h2>
               <p className="mt-1 text-sm text-gray-500">Select a chat to start messaging.</p>
             </div>
           </div>

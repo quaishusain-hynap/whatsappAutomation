@@ -35,7 +35,7 @@ function NavBar() {
 
   return (
     <header className="flex h-12 shrink-0 items-center gap-2 bg-wa-teal-dark px-4">
-      <span className="mr-2 font-semibold text-white">MB Travels</span>
+      <span className="mr-2 font-semibold text-white">WhatsApp Workspace</span>
       {tab('/', 'Chats')}
       {user?.role === 'admin' && tab('/connect', 'Connection')}
       {user?.role === 'admin' && tab('/admin/users', 'Users')}
